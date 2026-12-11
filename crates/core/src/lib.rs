@@ -32,6 +32,7 @@ pub mod imu;
 pub mod light;
 pub mod lines;
 pub mod network;
+pub mod photobooth;
 pub mod touch;
 
 pub mod timer;

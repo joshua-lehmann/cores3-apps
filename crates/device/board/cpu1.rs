@@ -36,14 +36,13 @@ pub(super) struct Cpu1 {
     /// The I2S controller, its DMA channel and its pins, for the microphones
     /// and the speaker. (I2S is the bus for audio samples.)
     pub(super) audio_resources: audio::Resources,
-    /// The Wi-Fi radio, for ESP-NOW.
-    pub(super) network_resources: network::Resources,
+    /// The Wi-Fi radio and queues for ESP-NOW. `None` when the board starts in
+    /// BLE mode (`Board::init_ble`).
+    pub(super) network: Option<(network::Resources, network::Runtime)>,
     /// Queues shared with the microphone and speaker handles.
     pub(super) audio: audio::Runtime,
     /// Signal shared with the IMU handle.
     pub(super) imu: imu::Runtime,
-    /// Queues shared with the network handle.
-    pub(super) network: network::Runtime,
     /// Queue shared with the touch handle.
     pub(super) touch: touch::Runtime,
     /// Signal shared with the backlight handle.
@@ -70,12 +69,9 @@ fn run(cpu1: Cpu1) {
     let executor = EXECUTOR.init(esp_rtos::embassy::Executor::new());
 
     executor.run(move |spawner| {
-        network::spawn(
-            &spawner,
-            cpu1.network_resources,
-            network::Config::default(),
-            cpu1.network,
-        );
+        if let Some((resources, runtime)) = cpu1.network {
+            network::spawn(&spawner, resources, network::Config::default(), runtime);
+        }
 
         // The async I2C driver must be created on the core that handles its
         // interrupt. So the blocking driver is converted here, not on CPU0.

@@ -7,6 +7,7 @@ Independent Rust firmware applications for the M5Stack CoreS3, with shared hardw
 | Simon Says | `simon_says` | Colour and sound memory game, solo or over ESP-NOW |
 | Timer | `timer` | Countdown presets from 30 seconds to 25 minutes, touch and tilt controls, and a completion chime |
 | Hardware demo | `demo` | Interactive screens for the board's capabilities |
+| Photobooth | `photobooth` | Standalone 1920s Art Deco instant camera printing directly to a Phomemo M02 Pro over BLE |
 
 Experimental firmware, including `imu_color`, `light_meter`, `color_ping`, `panic_backtrace`, and `template`, lives in the `cores3-experiments` package.
 
@@ -43,7 +44,7 @@ flowchart TD
 Each app has its own entry point and firmware binary. `Board::init()` provides handles to shared display, touch, IMU, audio, network, and other capabilities; application logic stays in its app. The hardware-independent `cores3-core` crate runs host tests. Autoflash is a separate tool, not firmware or a device-side launcher.
 
 ```text
-apps/{simon_says,timer,demo}/  standalone firmware packages
+apps/{simon_says,timer,demo,photobooth}/  standalone firmware packages
 apps/experiments/              experimental binaries
 crates/device/                 board, capabilities, UI, synthesis
 crates/core/                   shared hardware-independent logic
@@ -61,6 +62,7 @@ From the repository root, build one application:
 cargo build --release --package simon_says
 cargo build --release --package timer
 cargo build --release --package demo
+cargo build --release --package photobooth
 ```
 
 For an experimental binary, use e.g. `cargo build --release --package cores3-experiments --bin imu_color`. `cargo build --release` builds the workspace's default application packages.
@@ -89,6 +91,6 @@ cargo build --locked --release
 
 The firmware commands use the ESP toolchain; `scripts/test.sh` selects the host toolchain. See [Fallow audit notes](docs/fallow-audit.md) for known findings.
 
-After CI passes, a push to `main` that changes firmware source, shared crates, assets, or build configuration automatically publishes the next patch version (for example, `v0.2.3`). Documentation and Autoflash-only changes deploy the website without publishing firmware. Retrying a release reuses a stable tag already attached to its commit. Manual `v*` version tags remain supported. The release workflow builds merged `simon_says.bin`, `timer.bin`, and `demo.bin` assets. Autoflash discovers stable releases through the public GitHub API. GitHub Pages mirrors the release images for same-origin browser downloads because GitHub's asset download endpoint does not provide browser CORS access; a new release becomes flashable after the Pages deployment updates the mirror. The site publishes from the generated `gh-pages` branch; see [deployment and recovery details](tools/autoflash/README.md#pages-deployment-triggers).
+After CI passes, a push to `main` that changes firmware source, shared crates, assets, or build configuration automatically publishes the next patch version (for example, `v0.2.3`). Documentation and Autoflash-only changes deploy the website without publishing firmware. Retrying a release reuses a stable tag already attached to its commit. Manual `v*` version tags remain supported. The release workflow builds merged `simon_says.bin`, `timer.bin`, `demo.bin`, and `photobooth.bin` assets. Autoflash discovers stable releases through the public GitHub API. GitHub Pages mirrors the release images for same-origin browser downloads because GitHub's asset download endpoint does not provide browser CORS access; a new release becomes flashable after the Pages deployment updates the mirror. The site publishes from the generated `gh-pages` branch; see [deployment and recovery details](tools/autoflash/README.md#pages-deployment-triggers).
 
 For hardware and service details, see the crate documentation (`scripts/doc.sh`) and source modules. The [Autoflash server guide](tools/autoflash/SELF_HOSTING.md) covers configuration, network access, and ELF lookup.

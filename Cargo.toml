@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/device", "apps/simon_says", "apps/timer", "apps/demo", "apps/experiments"]
-default-members = ["apps/simon_says", "apps/timer", "apps/demo", "apps/experiments"]
+members = ["crates/core", "crates/device", "apps/simon_says", "apps/timer", "apps/demo", "apps/experiments", "apps/photobooth"]
+default-members = ["apps/simon_says", "apps/timer", "apps/demo", "apps/experiments", "apps/photobooth"]
 
 [workspace.package]
 # The one place the toolchain version is written down. CI and

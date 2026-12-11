@@ -1,0 +1,21 @@
+[package]
+name = "photobooth"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+esp-hal = { version = "1.2.0", git = "https://github.com/esp-rs/esp-hal", rev = "dbd951f78c1276461ea3050c2ba71f552a3508ef", features = ["esp32s3", "log-04", "unstable"] }
+esp-rtos = { version = "0.4.0", git = "https://github.com/esp-rs/esp-hal", rev = "dbd951f78c1276461ea3050c2ba71f552a3508ef", features = ["embassy", "esp-alloc", "esp-radio", "esp32s3", "log-04"] }
+esp-bootloader-esp-idf = { version = "0.6.0", git = "https://github.com/esp-rs/esp-hal", rev = "dbd951f78c1276461ea3050c2ba71f552a3508ef", features = ["esp32s3", "log-04"] }
+log = "0.4.27"
+embassy-executor = { version = "0.10.0", features = ["log"] }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5.0", features = ["log"] }
+embedded-graphics = "0.8"
+arrayvec = { version = "0.7.8", default-features = false }
+cores3-core = { path = "../../crates/core" }
+cores3-device = { path = "../../crates/device" }

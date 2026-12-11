@@ -53,4 +53,4 @@ pub mod synth;
 pub mod ui;
 
 // Both live in `src/board/`. The rest of that module stays private.
-pub use board::{Board, psram};
+pub use board::{BleBoard, Board, psram};

@@ -50,6 +50,7 @@ pub(crate) mod power;
 pub mod psram;
 pub(crate) mod registers;
 
+use embassy_executor::Spawner;
 use esp_hal::{clock::CpuClock, delay::Delay, timer::timg::TimerGroup};
 use log::{LevelFilter, info, warn};
 
@@ -57,6 +58,7 @@ use crate::{
     capabilities::{
         audio::{self, Microphone, Speaker},
         backlight::{self, Backlight},
+        ble::{self, BlePrinter},
         camera::{self, Camera},
         display::{self, Display},
         imu::{self, Imu},
@@ -120,6 +122,10 @@ const RECLAIMED_HEAP_BYTES: usize = 73744;
 /// Size of a second heap in internal RAM, taken from DRAM (the data RAM of
 /// the application). PSRAM is a separate heap; see [`psram`].
 const INTERNAL_HEAP_BYTES: usize = 72 * 1024;
+/// Smaller DRAM heap used by [`Board::init_ble`]: the BLE controller binary
+/// (`btdm_app`) reserves its own static DRAM, while `RECLAIMED_HEAP_BYTES`
+/// already supplies ~72 KiB of internal heap (104 KiB total).
+const BLE_INTERNAL_HEAP_BYTES: usize = 32 * 1024;
 
 /// One handle for each capability of the CoreS3 Lite.
 ///
@@ -163,23 +169,84 @@ pub struct Board {
     pub log: LogHistory,
 }
 
-impl Board {
-    /// Start the whole board. Call this once, as the first thing in `main`.
-    ///
-    /// It takes about half a second. Most of that time is spent waiting for
-    /// chips to finish their reset. At the end, it starts the capability
-    /// tasks on CPU1, the second CPU core.
-    ///
-    /// # Panics
-    ///
-    /// - When it is called a second time.
-    /// - When the power chip (AXP2101), the IO expander (AW9523) or the audio
-    ///   codecs do not answer on the I2C bus. The panic message names the
-    ///   chip. First, switch the board off and on again (unplug USB).
-    pub fn init() -> Self {
-        esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: RECLAIMED_HEAP_BYTES);
-        esp_alloc::heap_allocator!(size: INTERNAL_HEAP_BYTES);
+/// Handles returned by [`Board::init_ble`] when the radio is used for BLE
+/// instead of Wi-Fi/ESP-NOW.
+pub struct BleBoard {
+    /// The 320x240 pixel LCD screen.
+    pub display: Display,
+    /// The brightness of the screen's backlight.
+    pub backlight: Backlight,
+    /// The touch panel on top of the screen.
+    pub touch: Touch,
+    /// The IMU (inertial measurement unit).
+    pub imu: Imu,
+    /// The two microphones.
+    pub microphone: Microphone,
+    /// The loudspeaker.
+    pub speaker: Speaker,
+    /// The BLE thermal printer service for the Phomemo M02 Pro.
+    pub ble: BlePrinter,
+    /// The camera. `None` when the camera did not answer in `Board::init_ble`.
+    pub camera: Option<Camera>,
+    /// The ambient light sensor.
+    pub light: Option<Light>,
+    /// The proximity sensor.
+    pub proximity: Option<Proximity>,
+    /// The newest lines written with the `log` macros.
+    pub log: LogHistory,
+}
 
+/// Shared non-radio handles produced during board bring-up.
+struct CoreHandles {
+    /// LCD handle.
+    display: Display,
+    /// Backlight handle.
+    backlight: Backlight,
+    /// Touch handle.
+    touch: Touch,
+    /// IMU handle.
+    imu: Imu,
+    /// Microphone handle.
+    microphone: Microphone,
+    /// Speaker handle.
+    speaker: Speaker,
+    /// Optional camera handle.
+    camera: Option<Camera>,
+    /// Optional light sensor handle.
+    light: Option<Light>,
+    /// Optional proximity sensor handle.
+    proximity: Option<Proximity>,
+    /// Log ring history.
+    log: LogHistory,
+    /// Wi-Fi peripheral (used only by [`Board::init`]).
+    wifi: esp_hal::peripherals::WIFI<'static>,
+    /// Bluetooth peripheral (used only by [`Board::init_ble`]).
+    bt: esp_hal::peripherals::BT<'static>,
+    /// CPU control peripheral for starting CPU1.
+    cpu_ctrl: esp_hal::peripherals::CPU_CTRL<'static>,
+    /// Software interrupt for CPU1.
+    cpu1_intr: esp_hal::peripherals::FROM_CPU_INTR1<'static>,
+    /// System I2C bus handed to CPU1.
+    system_i2c: i2c::SystemI2cBlocking,
+    /// Audio hardware resources handed to CPU1.
+    audio_resources: audio::Resources,
+    /// Audio CPU1 runtime.
+    audio_runtime: audio::Runtime,
+    /// Backlight CPU1 runtime.
+    backlight_runtime: backlight::Runtime,
+    /// IMU CPU1 runtime.
+    imu_runtime: imu::Runtime,
+    /// Touch CPU1 runtime.
+    touch_runtime: touch::Runtime,
+    /// Optional light + proximity CPU1 runtimes.
+    light_runtimes: Option<(light::Runtime, proximity::Runtime)>,
+}
+
+impl Board {
+    /// Brings up all shared hardware up to the point where either Wi-Fi or BLE
+    /// is selected. Callers must initialize the DRAM internal heap first.
+    fn init_core() -> CoreHandles {
+        esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: RECLAIMED_HEAP_BYTES);
         logging::init(LevelFilter::Info);
         info!("M5Stack CoreS3 Lite booting");
 
@@ -272,10 +339,6 @@ impl Board {
             (None, None, None)
         };
 
-        // Every CPU1 capability comes as a pair: the handle for the
-        // application, and the runtime for its CPU1 task. Both use the same
-        // queues or signals.
-
         let audio::Endpoints {
             microphone,
             speaker,
@@ -289,54 +352,137 @@ impl Board {
             handle: imu,
             runtime: imu_runtime,
         } = imu::endpoints();
-        let network::Endpoints {
-            handle: network,
-            runtime: network_runtime,
-        } = network::endpoints();
         let touch::Endpoints {
             handle: touch,
             runtime: touch_runtime,
         } = touch::endpoints();
 
-        logging::report_memory("before CPU1 start");
-        cpu1::start(
-            peripherals.CPU_CTRL,
-            peripherals.FROM_CPU_INTR1,
-            cpu1::Cpu1 {
-                system_i2c,
-                audio_resources: audio::Resources {
-                    i2s0: peripherals.I2S0,
-                    dma: peripherals.DMA_CH0,
-                    mclk: peripherals.GPIO0,
-                    bclk: peripherals.GPIO34,
-                    word_select: peripherals.GPIO33,
-                    data_in: peripherals.GPIO14,
-                    data_out: peripherals.GPIO13,
-                },
-                network_resources: network::Resources {
-                    wifi: peripherals.WIFI,
-                },
-                audio: audio_runtime,
-                backlight: backlight_runtime,
-                imu: imu_runtime,
-                network: network_runtime,
-                touch: touch_runtime,
-                light: light_runtimes,
-            },
-        );
-
-        Board {
+        CoreHandles {
             display,
             backlight,
             touch,
             imu,
             microphone,
             speaker,
-            network,
             camera,
             light,
             proximity,
             log,
+            wifi: peripherals.WIFI,
+            bt: peripherals.BT,
+            cpu_ctrl: peripherals.CPU_CTRL,
+            cpu1_intr: peripherals.FROM_CPU_INTR1,
+            system_i2c,
+            audio_resources: audio::Resources {
+                i2s0: peripherals.I2S0,
+                dma: peripherals.DMA_CH0,
+                mclk: peripherals.GPIO0,
+                bclk: peripherals.GPIO34,
+                word_select: peripherals.GPIO33,
+                data_in: peripherals.GPIO14,
+                data_out: peripherals.GPIO13,
+            },
+            audio_runtime,
+            backlight_runtime,
+            imu_runtime,
+            touch_runtime,
+            light_runtimes,
+        }
+    }
+
+    /// Start the whole board with Wi-Fi / ESP-NOW. Call this once, as the first
+    /// thing in `main`.
+    ///
+    /// # Panics
+    ///
+    /// - When it is called a second time.
+    /// - When the power chip (AXP2101), the IO expander (AW9523) or the audio
+    ///   codecs do not answer on the I2C bus.
+    pub fn init() -> Self {
+        esp_alloc::heap_allocator!(size: INTERNAL_HEAP_BYTES);
+        let core = Self::init_core();
+        let network::Endpoints {
+            handle: network,
+            runtime: network_runtime,
+        } = network::endpoints();
+
+        logging::report_memory("before CPU1 start");
+        cpu1::start(
+            core.cpu_ctrl,
+            core.cpu1_intr,
+            cpu1::Cpu1 {
+                system_i2c: core.system_i2c,
+                audio_resources: core.audio_resources,
+                network: Some((network::Resources { wifi: core.wifi }, network_runtime)),
+                audio: core.audio_runtime,
+                backlight: core.backlight_runtime,
+                imu: core.imu_runtime,
+                touch: core.touch_runtime,
+                light: core.light_runtimes,
+            },
+        );
+
+        Board {
+            display: core.display,
+            backlight: core.backlight,
+            touch: core.touch,
+            imu: core.imu,
+            microphone: core.microphone,
+            speaker: core.speaker,
+            network,
+            camera: core.camera,
+            light: core.light,
+            proximity: core.proximity,
+            log: core.log,
+        }
+    }
+
+    /// Start the board with BLE enabled for the Phomemo M02 Pro printer
+    /// instead of Wi-Fi / ESP-NOW.
+    ///
+    /// # Panics
+    ///
+    /// - When called more than once.
+    /// - When the power chip (AXP2101), the IO expander (AW9523) or the audio
+    ///   codecs do not answer on the I2C bus.
+    pub fn init_ble(spawner: &Spawner) -> BleBoard {
+        esp_alloc::heap_allocator!(size: BLE_INTERNAL_HEAP_BYTES);
+        let core = Self::init_core();
+        let ble::Endpoints {
+            handle: ble,
+            runtime: ble_runtime,
+        } = ble::endpoints();
+
+        logging::report_memory("before CPU1 start (BLE mode)");
+        cpu1::start(
+            core.cpu_ctrl,
+            core.cpu1_intr,
+            cpu1::Cpu1 {
+                system_i2c: core.system_i2c,
+                audio_resources: core.audio_resources,
+                network: None,
+                audio: core.audio_runtime,
+                backlight: core.backlight_runtime,
+                imu: core.imu_runtime,
+                touch: core.touch_runtime,
+                light: core.light_runtimes,
+            },
+        );
+
+        ble::spawn(spawner, ble::Resources { bt: core.bt }, ble_runtime);
+
+        BleBoard {
+            display: core.display,
+            backlight: core.backlight,
+            touch: core.touch,
+            imu: core.imu,
+            microphone: core.microphone,
+            speaker: core.speaker,
+            ble,
+            camera: core.camera,
+            light: core.light,
+            proximity: core.proximity,
+            log: core.log,
         }
     }
 }
