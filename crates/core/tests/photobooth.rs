@@ -4,8 +4,9 @@
 use cores3_core::photobooth::{
     image::{
         CARD_BYTES, CARD_HEIGHT, CARD_WIDTH, DitherScratch, MonoBitmap, PHOTO_H, PHOTO_W, PHOTO_X,
-        PHOTO_Y, card_box_coverage, card_pixel_is_black, compose_photo_card, compose_test_card,
-        compute_contrast_bounds, rgb565_be_to_luma, stretch_contrast,
+        PHOTO_Y, card_box_coverage, card_pixel_is_black, compose_photo_card,
+        compose_photo_card_from_luma, compose_test_card, compute_contrast_bounds,
+        prepare_photo_luma, rgb565_be_to_luma, stretch_contrast,
     },
     protocol::{
         DEFAULT_CHUNK_BYTES, DEFAULT_FEED_LINES, FEED_COMMAND_LEN, INIT_SEQUENCE,
@@ -279,4 +280,37 @@ fn card_box_coverage_averages_checkerboard_to_midgray() {
     let mid = card_box_coverage(&card, 0, 0, 8, 8);
     assert!((120..=135).contains(&mid), "expected ~127, got {mid}");
     assert_eq!(card_box_coverage(&card, 100, 100, 108, 108), 0);
+}
+
+#[test]
+fn prepare_photo_luma_and_compose_from_luma_preserve_gradient() {
+    let w = 320usize;
+    let h = 240usize;
+    let mut rgb565 = vec![0u8; w * h * 2];
+    for y in 0..h {
+        for x in 0..w {
+            let v = ((x * 255) / (w - 1)) as u16;
+            let px = ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3);
+            let idx = (y * w + x) * 2;
+            rgb565[idx] = (px >> 8) as u8;
+            rgb565[idx + 1] = (px & 0xFF) as u8;
+        }
+    }
+    let mut luma = vec![0u8; w * h];
+    prepare_photo_luma(&rgb565, w, h, &mut luma);
+    assert!(luma[120 * w + 10] < 40);
+    assert!(luma[120 * w + 310] > 215);
+
+    let mut card = vec![0u8; CARD_BYTES];
+    let mut scratch = Box::new(DitherScratch::new());
+    compose_photo_card_from_luma(&luma, w, h, &mut card, &mut scratch);
+    let left_ink = card_box_coverage(&card, PHOTO_X, PHOTO_Y, PHOTO_X + 120, PHOTO_Y + PHOTO_H);
+    let right_ink = card_box_coverage(
+        &card,
+        PHOTO_X + PHOTO_W - 120,
+        PHOTO_Y,
+        PHOTO_X + PHOTO_W,
+        PHOTO_Y + PHOTO_H,
+    );
+    assert!(left_ink > right_ink + 100);
 }

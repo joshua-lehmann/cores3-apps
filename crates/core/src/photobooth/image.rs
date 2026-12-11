@@ -453,12 +453,124 @@ fn dither_photo_window(
     }
 }
 
+/// Prepares a clean, contrast-balanced, lightly sharpened grayscale luma image
+/// (`src_w * src_h` bytes) from a big-endian RGB565 camera frame.
+///
+/// The same luma buffer drives both the smooth LCD preview and the 576-dot
+/// thermal printer dithering so what you see matches what prints.
+pub fn prepare_photo_luma(rgb565_be: &[u8], src_w: usize, src_h: usize, out_luma: &mut [u8]) {
+    let pixel_count = src_w.saturating_mul(src_h);
+    if pixel_count == 0 || rgb565_be.len() < pixel_count * 2 || out_luma.len() < pixel_count {
+        return;
+    }
+
+    let (lo, hi) = compute_contrast_bounds(rgb565_be, src_w, src_h);
+    for i in 0..pixel_count {
+        let luma = rgb565_be_to_luma(rgb565_be[i * 2], rgb565_be[i * 2 + 1]);
+        out_luma[i] = stretch_contrast(luma, lo, hi);
+    }
+
+    // Light in-place 3x3 unsharp mask (25% strength) using two tiny row copies
+    // so facial edges (eyes, glasses, smiles) stay crisp on 300 DPI thermal
+    // paper without amplifying noise.
+    if src_w < 3 || src_h < 3 {
+        return;
+    }
+    let mut prev_row = [0u8; 320];
+    let mut curr_row = [0u8; 320];
+    if src_w > prev_row.len() {
+        return;
+    }
+    prev_row[..src_w].copy_from_slice(&out_luma[..src_w]);
+    curr_row[..src_w].copy_from_slice(&out_luma[src_w..src_w * 2]);
+
+    for y in 1..src_h - 1 {
+        let row_offset = y * src_w;
+        let next_offset = (y + 1) * src_w;
+        for x in 1..src_w - 1 {
+            let center = i32::from(curr_row[x]);
+            let avg = (i32::from(prev_row[x])
+                + i32::from(out_luma[next_offset + x])
+                + i32::from(curr_row[x - 1])
+                + i32::from(curr_row[x + 1]))
+                / 4;
+            let sharpened = center + (center - avg) / 3;
+            out_luma[row_offset + x] = sharpened.clamp(0, 255) as u8;
+        }
+        prev_row[..src_w].copy_from_slice(&curr_row[..src_w]);
+        curr_row[..src_w].copy_from_slice(&out_luma[next_offset..next_offset + src_w]);
+    }
+}
+
+/// Samples a grayscale luma buffer at 8.8 fixed-point coordinates using
+/// bilinear interpolation.
+#[must_use]
+fn sample_bilinear_gray(luma: &[u8], src_w: usize, src_h: usize, fx: usize, fy: usize) -> u8 {
+    let x0 = (fx >> 8).min(src_w.saturating_sub(1));
+    let y0 = (fy >> 8).min(src_h.saturating_sub(1));
+    let x1 = (x0 + 1).min(src_w.saturating_sub(1));
+    let y1 = (y0 + 1).min(src_h.saturating_sub(1));
+    let wx = fx & 0xFF;
+    let wy = fy & 0xFF;
+
+    let read = |x: usize, y: usize| -> usize {
+        luma.get(y * src_w + x)
+            .copied()
+            .map(usize::from)
+            .unwrap_or(128)
+    };
+
+    let c00 = read(x0, y0);
+    let c10 = read(x1, y0);
+    let c01 = read(x0, y1);
+    let c11 = read(x1, y1);
+
+    let top = c00 * (256 - wx) + c10 * wx;
+    let bot = c01 * (256 - wx) + c11 * wx;
+    ((top * (256 - wy) + bot * wy) >> 16).min(255) as u8
+}
+
+/// Composes a complete 576x540 vintage monochrome thermal photo card from a
+/// prepared grayscale luma image (`src_w * src_h` bytes).
+pub fn compose_photo_card_from_luma(
+    luma: &[u8],
+    src_w: usize,
+    src_h: usize,
+    out_bitmap: &mut [u8],
+    scratch: &mut DitherScratch,
+) {
+    let mut bitmap = MonoBitmap::new(out_bitmap, CARD_HEIGHT);
+    draw_vintage_frame(&mut bitmap);
+
+    if src_w == 0 || src_h == 0 || luma.len() < src_w * src_h {
+        return;
+    }
+
+    // Compute aspect-preserving center crop inside the source frame.
+    let (crop_x, crop_y, crop_w, crop_h) = if src_w * PHOTO_H > src_h * PHOTO_W {
+        let cw = (src_h * PHOTO_W) / PHOTO_H;
+        ((src_w - cw) / 2, 0, cw, src_h)
+    } else {
+        let ch = (src_w * PHOTO_H) / PHOTO_W;
+        (0, (src_h - ch) / 2, src_w, ch)
+    };
+
+    let step_x = ((crop_w.saturating_sub(1)) << 8) / PHOTO_W.saturating_sub(1).max(1);
+    let step_y = ((crop_h.saturating_sub(1)) << 8) / PHOTO_H.saturating_sub(1).max(1);
+    let base_x = crop_x << 8;
+    let base_y = crop_y << 8;
+
+    dither_photo_window(&mut bitmap, scratch, |x, y| {
+        sample_bilinear_gray(luma, src_w, src_h, base_x + x * step_x, base_y + y * step_y)
+    });
+}
+
 /// Converts a captured big-endian RGB565 camera frame into a complete 576x540
 /// vintage monochrome thermal photo card.
 ///
 /// Preserves the aspect ratio of the source image (center-cropping if the
 /// source aspect differs from 4:3) and applies automatic contrast stretching
-/// plus Atkinson dithering.
+/// plus serpentine Floyd-Steinberg dithering.
 pub fn compose_photo_card(
     rgb565_be: &[u8],
     src_w: usize,

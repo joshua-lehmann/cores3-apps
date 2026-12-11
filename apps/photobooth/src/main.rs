@@ -7,8 +7,8 @@ use core::fmt::Write as _;
 
 use arrayvec::ArrayString;
 use cores3_core::photobooth::image::{
-    CARD_BYTES, CARD_HEIGHT, CARD_WIDTH, DitherScratch, card_box_coverage, compose_photo_card,
-    compose_test_card,
+    CARD_BYTES, CARD_HEIGHT, CARD_WIDTH, DitherScratch, card_box_coverage,
+    compose_photo_card_from_luma, compose_test_card, prepare_photo_luma,
 };
 use cores3_device::{
     BleBoard, Board,
@@ -106,6 +106,7 @@ async fn main(spawner: Spawner) -> ! {
 
     // Large buffers live in external 8 MiB PSRAM, never on CPU0's stack.
     let raw_frame = psram::leaked_slice(camera::WIDTH * camera::HEIGHT * BYTES_PER_PIXEL, 0u8);
+    let photo_luma = psram::leaked_slice(camera::WIDTH * camera::HEIGHT, 0u8);
     let card_bitmap = psram::leaked_slice(CARD_BYTES, 0u8);
     let dither_scratch = psram::leaked_value(DitherScratch::new);
 
@@ -174,8 +175,14 @@ async fn main(spawner: Spawner) -> ! {
                         if capture_frame_to_psram(cam, raw_frame) {
                             play_shutter_click(&mut speaker);
                             cam.pause();
-                            compose_photo_card(
+                            prepare_photo_luma(
                                 raw_frame,
+                                camera::WIDTH,
+                                camera::HEIGHT,
+                                photo_luma,
+                            );
+                            compose_photo_card_from_luma(
+                                photo_luma,
                                 camera::WIDTH,
                                 camera::HEIGHT,
                                 card_bitmap,
@@ -256,7 +263,7 @@ async fn main(spawner: Spawner) -> ! {
             AppMode::Preview { is_test } => {
                 if viewport_dirty {
                     viewport_dirty = false;
-                    draw_preview_viewport(&mut viewport_canvas, card_bitmap, is_test);
+                    draw_preview_viewport(&mut viewport_canvas, photo_luma, card_bitmap, is_test);
                     let mut surface = display.surface(VIEWPORT);
                     viewport_canvas.show(&mut surface);
                 }
@@ -574,18 +581,62 @@ fn draw_no_camera_viewport(canvas: &mut Canvas) {
     );
 }
 
-/// Renders the scaled 1-bit monochrome thermal card preview inside the
-/// viewport so the user sees the exact framed print before sending it.
-fn draw_preview_viewport(canvas: &mut Canvas, card_bitmap: &[u8], is_test: bool) {
+/// Renders a crisp, smooth warm-monochrome preview of the captured photo
+/// directly from `photo_luma` (or an area-averaged preview of `card_bitmap`
+/// for the calibration test card).
+fn draw_preview_viewport(
+    canvas: &mut Canvas,
+    photo_luma: &[u8],
+    card_bitmap: &[u8],
+    is_test: bool,
+) {
     canvas.clear(BG_OBSIDIAN);
 
-    // Fit 576x540 card into 154px height -> 164x154 preview, positioned left-center.
-    let preview_h = 154usize;
-    let preview_w = (CARD_WIDTH * preview_h) / CARD_HEIGHT;
-    let origin_x = ((320 - preview_w) / 2) as i32;
-    let origin_y = 6i32;
+    if is_test {
+        let preview_h = 154usize;
+        let preview_w = (CARD_WIDTH * preview_h) / CARD_HEIGHT;
+        let origin_x = ((320 - preview_w) / 2) as i32;
+        let origin_y = 6i32;
 
-    // Gold Art Deco mat around the thermal paper preview.
+        let mat = Rectangle::new(
+            Point::new(origin_x - 3, origin_y - 3),
+            Size::new((preview_w + 6) as u32, (preview_h + 6) as u32),
+        );
+        let _ = mat
+            .into_styled(PrimitiveStyle::with_stroke(GOLD, 2))
+            .draw(canvas);
+
+        for py in 0..preview_h {
+            let sy0 = (py * CARD_HEIGHT) / preview_h;
+            let sy1 = ((py + 1) * CARD_HEIGHT) / preview_h;
+            for px in 0..preview_w {
+                let sx0 = (px * CARD_WIDTH) / preview_w;
+                let sx1 = ((px + 1) * CARD_WIDTH) / preview_w;
+                let ink = card_box_coverage(card_bitmap, sx0, sy0, sx1, sy1);
+                let _ = Pixel(
+                    Point::new(origin_x + px as i32, origin_y + py as i32),
+                    thermal_preview_tone(ink),
+                )
+                .draw(canvas);
+            }
+        }
+        common::centered_text(
+            canvas,
+            Rectangle::new(Point::new(4, 72), Size::new(66, 22)),
+            "TEST",
+            common::DENSE_FONT,
+            GOLD_BRIGHT,
+        );
+        return;
+    }
+
+    // Full-height 4:3 smooth B&W portrait preview (208x156) directly from the
+    // prepared 320x240 luma buffer: zero 1-bit dither aliasing on the LCD.
+    let preview_h = 156usize;
+    let preview_w = 208usize;
+    let origin_x = ((320 - preview_w) / 2) as i32;
+    let origin_y = 5i32;
+
     let mat = Rectangle::new(
         Point::new(origin_x - 3, origin_y - 3),
         Size::new((preview_w + 6) as u32, (preview_h + 6) as u32),
@@ -595,29 +646,17 @@ fn draw_preview_viewport(canvas: &mut Canvas, card_bitmap: &[u8], is_test: bool)
         .draw(canvas);
 
     for py in 0..preview_h {
-        let sy0 = (py * CARD_HEIGHT) / preview_h;
-        let sy1 = ((py + 1) * CARD_HEIGHT) / preview_h;
+        let src_y = (py * camera::HEIGHT) / preview_h;
+        let row_base = src_y * camera::WIDTH;
         for px in 0..preview_w {
-            let sx0 = (px * CARD_WIDTH) / preview_w;
-            let sx1 = ((px + 1) * CARD_WIDTH) / preview_w;
-            let ink = card_box_coverage(card_bitmap, sx0, sy0, sx1, sy1);
-            let color = thermal_preview_tone(ink);
+            let src_x = (px * camera::WIDTH) / preview_w;
+            let luma = photo_luma[row_base + src_x];
             let _ = Pixel(
                 Point::new(origin_x + px as i32, origin_y + py as i32),
-                color,
+                thermal_preview_tone(255 - luma),
             )
             .draw(canvas);
         }
-    }
-
-    if is_test {
-        common::centered_text(
-            canvas,
-            Rectangle::new(Point::new(4, 72), Size::new(66, 22)),
-            "TEST",
-            common::DENSE_FONT,
-            GOLD_BRIGHT,
-        );
     }
 }
 
