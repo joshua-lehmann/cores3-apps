@@ -4,7 +4,7 @@
 use cores3_core::photobooth::{
     image::{
         CARD_BYTES, CARD_HEIGHT, CARD_WIDTH, DitherScratch, MonoBitmap, PHOTO_H, PHOTO_W, PHOTO_X,
-        PHOTO_Y, card_pixel_is_black, compose_photo_card, compose_test_card,
+        PHOTO_Y, card_box_coverage, card_pixel_is_black, compose_photo_card, compose_test_card,
         compute_contrast_bounds, rgb565_be_to_luma, stretch_contrast,
     },
     protocol::{
@@ -265,4 +265,18 @@ fn compose_test_card_draws_frame_captions_and_gradient() {
         footer_dots > 300,
         "expected footer text dots, got {footer_dots}"
     );
+}
+
+#[test]
+fn card_box_coverage_averages_checkerboard_to_midgray() {
+    let mut card = vec![0u8; CARD_BYTES];
+    let mut bmp = MonoBitmap::new(&mut card, CARD_HEIGHT);
+    for y in 0..8 {
+        for x in 0..8 {
+            bmp.set_pixel(x, y, (x + y) % 2 == 0);
+        }
+    }
+    let mid = card_box_coverage(&card, 0, 0, 8, 8);
+    assert!((120..=135).contains(&mid), "expected ~127, got {mid}");
+    assert_eq!(card_box_coverage(&card, 100, 100, 108, 108), 0);
 }

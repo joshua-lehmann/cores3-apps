@@ -7,7 +7,7 @@ use core::fmt::Write as _;
 
 use arrayvec::ArrayString;
 use cores3_core::photobooth::image::{
-    CARD_BYTES, CARD_HEIGHT, CARD_WIDTH, DitherScratch, card_pixel_is_black, compose_photo_card,
+    CARD_BYTES, CARD_HEIGHT, CARD_WIDTH, DitherScratch, card_box_coverage, compose_photo_card,
     compose_test_card,
 };
 use cores3_device::{
@@ -582,7 +582,7 @@ fn draw_preview_viewport(canvas: &mut Canvas, card_bitmap: &[u8], is_test: bool)
     // Fit 576x540 card into 154px height -> 164x154 preview, positioned left-center.
     let preview_h = 154usize;
     let preview_w = (CARD_WIDTH * preview_h) / CARD_HEIGHT;
-    let origin_x = 18i32;
+    let origin_x = ((320 - preview_w) / 2) as i32;
     let origin_y = 6i32;
 
     // Gold Art Deco mat around the thermal paper preview.
@@ -595,14 +595,13 @@ fn draw_preview_viewport(canvas: &mut Canvas, card_bitmap: &[u8], is_test: bool)
         .draw(canvas);
 
     for py in 0..preview_h {
-        let src_y = (py * CARD_HEIGHT) / preview_h;
+        let sy0 = (py * CARD_HEIGHT) / preview_h;
+        let sy1 = ((py + 1) * CARD_HEIGHT) / preview_h;
         for px in 0..preview_w {
-            let src_x = (px * CARD_WIDTH) / preview_w;
-            let color = if card_pixel_is_black(card_bitmap, src_x, src_y) {
-                BG_OBSIDIAN
-            } else {
-                IVORY
-            };
+            let sx0 = (px * CARD_WIDTH) / preview_w;
+            let sx1 = ((px + 1) * CARD_WIDTH) / preview_w;
+            let ink = card_box_coverage(card_bitmap, sx0, sy0, sx1, sy1);
+            let color = thermal_preview_tone(ink);
             let _ = Pixel(
                 Point::new(origin_x + px as i32, origin_y + py as i32),
                 color,
@@ -611,51 +610,26 @@ fn draw_preview_viewport(canvas: &mut Canvas, card_bitmap: &[u8], is_test: bool)
         }
     }
 
-    // Right-hand Art Deco caption panel.
-    let info_x = origin_x + preview_w as i32 + 12;
-    let info_w = (320 - info_x - 8).max(40) as u32;
-    let title = if is_test { "TEST CARD" } else { "PREVIEW" };
-    common::centered_text(
-        canvas,
-        Rectangle::new(Point::new(info_x, 22), Size::new(info_w, 20)),
-        title,
-        common::TITLE_FONT,
-        GOLD_BRIGHT,
-    );
-    let _ = Line::new(
-        Point::new(info_x + 8, 46),
-        Point::new(info_x + info_w as i32 - 8, 46),
-    )
-    .into_styled(PrimitiveStyle::with_stroke(GOLD_DIM, 1))
-    .draw(canvas);
-    common::centered_text(
-        canvas,
-        Rectangle::new(Point::new(info_x, 58), Size::new(info_w, 18)),
-        "576 DOT MONO",
-        common::DENSE_FONT,
-        IVORY,
-    );
-    common::centered_text(
-        canvas,
-        Rectangle::new(Point::new(info_x, 80), Size::new(info_w, 18)),
-        "ATKINSON",
-        common::DENSE_FONT,
-        GOLD,
-    );
-    common::centered_text(
-        canvas,
-        Rectangle::new(Point::new(info_x, 114), Size::new(info_w, 18)),
-        "TAP PRINT",
-        common::DENSE_FONT,
-        IVORY,
-    );
-    common::centered_text(
-        canvas,
-        Rectangle::new(Point::new(info_x, 132), Size::new(info_w, 18)),
-        "OR RETAKE",
-        common::DENSE_FONT,
-        GOLD_DIM,
-    );
+    if is_test {
+        common::centered_text(
+            canvas,
+            Rectangle::new(Point::new(4, 72), Size::new(66, 22)),
+            "TEST",
+            common::DENSE_FONT,
+            GOLD_BRIGHT,
+        );
+    }
+}
+
+/// Maps local ink coverage (`0` = paper ivory, `255` = obsidian ink) to an
+/// `Rgb565` preview shade.
+const fn thermal_preview_tone(ink: u8) -> Rgb565 {
+    let inv = 255u16 - ink as u16;
+    // Warm paper white (246, 240, 223) down to obsidian (11, 10, 8).
+    let r = (11 + (inv * 235) / 255) as u8;
+    let g = (10 + (inv * 230) / 255) as u8;
+    let b = (8 + (inv * 215) / 255) as u8;
+    Rgb565::new(r >> 3, g >> 2, b >> 3)
 }
 
 /// Renders the Art Deco print progress, completion, or error screen inside the

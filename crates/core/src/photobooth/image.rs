@@ -41,13 +41,14 @@ const MIN_CONTRAST_SPAN: u8 = 48;
 /// Number of histogram buckets used for percentile contrast estimation.
 const HIST_BINS: usize = 64;
 
-/// Reusable error-diffusion line buffers for Atkinson dithering.
+/// Reusable error-diffusion line buffers for serpentine Floyd-Steinberg
+/// dithering.
 ///
 /// Allocate this in PSRAM (or on the heap in host tests) rather than on a task
 /// stack.
 pub struct DitherScratch {
-    /// Rolling 3-row signed error accumulator (`current`, `+1`, `+2`).
-    err: [[i16; PHOTO_W]; 3],
+    /// Rolling 2-row signed error accumulator (`current`, `next`).
+    err: [[i16; PHOTO_W]; 2],
 }
 
 impl DitherScratch {
@@ -55,7 +56,7 @@ impl DitherScratch {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            err: [[0; PHOTO_W]; 3],
+            err: [[0; PHOTO_W]; 2],
         }
     }
 
@@ -269,7 +270,7 @@ pub fn compute_contrast_bounds(rgb565_be: &[u8], src_w: usize, src_h: usize) -> 
         return (0, 255);
     }
 
-    let low_target = (total / 50).max(1);
+    let low_target = (total / 100).max(1);
     let high_target = total.saturating_sub(low_target);
 
     let mut acc = 0u32;
@@ -300,8 +301,9 @@ pub fn compute_contrast_bounds(rgb565_be: &[u8], src_w: usize, src_h: usize) -> 
     }
 }
 
-/// Maps `luma` through `[lo..hi]` linear stretching and a mild S-curve for
-/// crisp thermal print contrast.
+/// Maps `luma` through gentle `[lo..hi]` auto-levels with a slight midtone
+/// lift to compensate for thermal dot gain so portraits stay clear and
+/// recognizable.
 #[must_use]
 pub fn stretch_contrast(luma: u8, lo: u8, hi: u8) -> u8 {
     let span = hi.saturating_sub(lo).max(1);
@@ -312,9 +314,10 @@ pub fn stretch_contrast(luma: u8, lo: u8, hi: u8) -> u8 {
     } else {
         (u32::from(luma - lo) * 255) / u32::from(span)
     };
-    // Mild smoothstep S-curve: 0.65 * linear + 0.35 * smoothstep(linear).
-    let smooth = (linear * linear * (3 * 255 - 2 * linear)) / (255 * 255);
-    ((linear * 65 + smooth * 35) / 100).min(255) as u8
+    // Gentle midtone lift (gamma ~0.85) so faces don't print too dark on
+    // thermal paper: blend 70% linear + 30% sqrt-like lift.
+    let lifted = ((linear * 255).isqrt() * 255) / 255;
+    ((linear * 70 + lifted * 30) / 100).min(255) as u8
 }
 
 /// Samples a big-endian RGB565 image at fractional coordinates `(fx, fy)` in
@@ -389,8 +392,11 @@ pub fn draw_vintage_frame(bitmap: &mut MonoBitmap<'_>) {
     bitmap.draw_centered_text(FOOTER_TEXT, CARD_WIDTH / 2, 499, 3, 3, 6);
 }
 
-/// Applies Atkinson dithering over the photo window using a caller-supplied
-/// luma generator `luma_at(x, y) -> u8`.
+/// Applies serpentine Floyd-Steinberg dithering over the photo window using a
+/// caller-supplied luma generator `luma_at(x, y) -> u8`.
+///
+/// Full 16/16 error diffusion preserves facial midtones cleanly on 300 DPI
+/// thermal paper, while alternating scan direction prevents diagonal artifacts.
 fn dither_photo_window(
     bitmap: &mut MonoBitmap<'_>,
     scratch: &mut DitherScratch,
@@ -399,34 +405,48 @@ fn dither_photo_window(
     scratch.reset();
 
     for y in 0..PHOTO_H {
-        let r0 = y % 3;
-        let r1 = (y + 1) % 3;
-        let r2 = (y + 2) % 3;
+        let r0 = y & 1;
+        let r1 = r0 ^ 1;
+        let left_to_right = (y & 1) == 0;
 
-        for x in 0..PHOTO_W {
+        for step in 0..PHOTO_W {
+            let x = if left_to_right {
+                step
+            } else {
+                PHOTO_W - 1 - step
+            };
             let base = i16::from(luma_at(x, y));
             let val = (base + scratch.err[r0][x]).clamp(0, 255);
             let is_black = val < 128;
             let quantized = if is_black { 0i16 } else { 255i16 };
             bitmap.set_pixel(PHOTO_X + x, PHOTO_Y + y, is_black);
 
-            // Atkinson dithering distributes 6/8 of quantization error to 6 neighbors.
-            let q_err = (val - quantized) / 8;
-            if q_err != 0 {
-                if x + 1 < PHOTO_W {
-                    scratch.err[r0][x + 1] = scratch.err[r0][x + 1].saturating_add(q_err);
+            let err = val - quantized;
+            if err != 0 {
+                let e7 = (err * 7) / 16;
+                let e3 = (err * 3) / 16;
+                let e5 = (err * 5) / 16;
+                let e1 = err - e7 - e3 - e5;
+
+                if left_to_right {
+                    if x + 1 < PHOTO_W {
+                        scratch.err[r0][x + 1] = scratch.err[r0][x + 1].saturating_add(e7);
+                        scratch.err[r1][x + 1] = scratch.err[r1][x + 1].saturating_add(e1);
+                    }
+                    if x > 0 {
+                        scratch.err[r1][x - 1] = scratch.err[r1][x - 1].saturating_add(e3);
+                    }
+                    scratch.err[r1][x] = scratch.err[r1][x].saturating_add(e5);
+                } else {
+                    if x > 0 {
+                        scratch.err[r0][x - 1] = scratch.err[r0][x - 1].saturating_add(e7);
+                        scratch.err[r1][x - 1] = scratch.err[r1][x - 1].saturating_add(e1);
+                    }
+                    if x + 1 < PHOTO_W {
+                        scratch.err[r1][x + 1] = scratch.err[r1][x + 1].saturating_add(e3);
+                    }
+                    scratch.err[r1][x] = scratch.err[r1][x].saturating_add(e5);
                 }
-                if x + 2 < PHOTO_W {
-                    scratch.err[r0][x + 2] = scratch.err[r0][x + 2].saturating_add(q_err);
-                }
-                if x > 0 {
-                    scratch.err[r1][x - 1] = scratch.err[r1][x - 1].saturating_add(q_err);
-                }
-                scratch.err[r1][x] = scratch.err[r1][x].saturating_add(q_err);
-                if x + 1 < PHOTO_W {
-                    scratch.err[r1][x + 1] = scratch.err[r1][x + 1].saturating_add(q_err);
-                }
-                scratch.err[r2][x] = scratch.err[r2][x].saturating_add(q_err);
             }
         }
         scratch.err[r0].fill(0);
@@ -533,4 +553,36 @@ pub fn card_pixel_is_black(card_bytes: &[u8], x: usize, y: usize) -> bool {
         return false;
     }
     (card_bytes[idx] & (0x80u8 >> (x & 7))) != 0
+}
+
+/// Computes the area-averaged ink coverage (`0` = all white, `255` = all
+/// black) over `[x0..x1, y0..y1)` of a 576-dot monochrome card.
+///
+/// Using box averaging instead of point sampling preserves smooth grayscale
+/// tones and crisp text strokes when downscaling a 576x540 dithered bitmap
+/// onto the 320x240 LCD preview.
+#[must_use]
+pub fn card_box_coverage(card_bytes: &[u8], x0: usize, y0: usize, x1: usize, y1: usize) -> u8 {
+    let x_end = x1.max(x0 + 1).min(CARD_WIDTH);
+    let y_end = y1.max(y0 + 1).min(CARD_HEIGHT);
+    if x0 >= x_end || y0 >= y_end {
+        return 0;
+    }
+
+    let mut black = 0u32;
+    let mut total = 0u32;
+    for y in y0..y_end {
+        let row_base = y * ROW_BYTES;
+        if row_base + ROW_BYTES > card_bytes.len() {
+            break;
+        }
+        for x in x0..x_end {
+            if (card_bytes[row_base + (x >> 3)] & (0x80u8 >> (x & 7))) != 0 {
+                black += 1;
+            }
+            total += 1;
+        }
+    }
+
+    (black * 255).checked_div(total).unwrap_or(0) as u8
 }
